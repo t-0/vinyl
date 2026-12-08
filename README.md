@@ -160,3 +160,7 @@ They push 200k random operations through the app state against an 8k-track libra
 - remove trivial dependencies - dirs and walkdir
 - fix up docs to match formats actually supported
 - added --version
+
+### v1.0.12
+
+- dependency updates
