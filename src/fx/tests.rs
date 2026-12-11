@@ -494,3 +494,37 @@ fn tape_modes_alter_signal() {
         / clean.len() as f32;
     assert!(diff > 0.001, "cassette left the signal unchanged");
 }
+#[test]
+fn position_counts_frames_in_source_time_and_follows_seeks() {
+    let sr = 44_100u32;
+    let data = sine(sr as usize * 2 * 2); // two seconds, stereo
+    let src = SamplesBuffer::new(NonZero::new(2).unwrap(), NonZero::new(sr).unwrap(), data);
+    let mut fx = Fx::new(src, Arc::new(Mutex::new(FxParams::default())), None);
+    let pos = fx.position();
+    assert_eq!(pos.get(), Duration::ZERO);
+    // Half a second of stereo samples: the position is published every
+    // REFRESH_FRAMES frames, so it may lag by less than that.
+    let half = sr as usize / 2;
+    for _ in 0..half * 2 {
+        fx.next().unwrap();
+    }
+    let got = pos.get().as_secs_f64();
+    let lag = REFRESH_FRAMES as f64 / sr as f64;
+    assert!(
+        (0.5 - got) >= 0.0 && (0.5 - got) <= lag,
+        "after half a second the position reads {got}"
+    );
+    fx.try_seek(Duration::from_millis(1500)).unwrap();
+    assert!(
+        (pos.get().as_secs_f64() - 1.5).abs() < 1e-6,
+        "seek did not move the position: {:?}",
+        pos.get()
+    );
+    let rest = fx.by_ref().count();
+    assert_eq!(rest, half * 2, "half a second should remain after the seek");
+    let end = pos.get().as_secs_f64();
+    assert!(
+        (2.0 - end) >= 0.0 && (2.0 - end) <= lag,
+        "at the end the position reads {end}"
+    );
+}

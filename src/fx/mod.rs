@@ -21,6 +21,8 @@ pub use fx_params::{
 };
 use rng::Rng;
 use rodio::{ChannelCount, Sample, SampleRate, Source};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 pub use stereo_mode::{StereoMode, WIDTH_MAX};
 /// Time constant of the ramp between preamp gains, so a measurement that
@@ -28,6 +30,23 @@ pub use stereo_mode::{StereoMode, WIDTH_MAX};
 const GAIN_RAMP_SECS: f32 = 0.3;
 const REFRESH_FRAMES: u64 = 256;
 const BASE_DELAY_SECS: f32 = 0.016;
+/// Playback position within the source, shared with the UI thread.
+///
+/// rodio's own position counter runs in output time, so at any speed other
+/// than 100% it drifts away from the file's timeline: at 95% a four-minute
+/// track reads as four minutes twelve. The chain counts the frames it has
+/// pulled from the decoder instead, which is time in the file whatever the
+/// speed, and resets that count when the decoder is seeked.
+#[derive(Clone, Default)]
+pub struct SharedPos(Arc<AtomicU64>);
+impl SharedPos {
+    pub fn get(&self) -> Duration {
+        Duration::from_micros(self.0.load(Ordering::Relaxed))
+    }
+    fn set(&self, d: Duration) {
+        self.0.store(d.as_micros() as u64, Ordering::Relaxed);
+    }
+}
 #[inline]
 fn soft_limit(y: f32) -> f32 {
     const KNEE: f32 = 0.8;
@@ -50,6 +69,10 @@ pub struct Fx<S: Source> {
     tap: Option<SharedTap>,
     tap_pending: Vec<f32>,
     frames: u64,
+    /// Frames pulled from `inner` since the start of the file or the last
+    /// seek; `pos` is this in seconds.
+    pos_frames: u64,
+    pos: SharedPos,
     rng: Rng,
     frame_delay: f32,
     frame_pop: f32,
@@ -91,6 +114,8 @@ impl<S: Source> Fx<S> {
             tap,
             tap_pending: Vec::with_capacity(REFRESH_FRAMES as usize),
             frames: 0,
+            pos_frames: 0,
+            pos: SharedPos::default(),
             rng: Rng(0x9E37_79B9),
             frame_delay: BASE_DELAY_SECS,
             frame_pop: 0.0,
@@ -106,6 +131,15 @@ impl<S: Source> Fx<S> {
         };
         fx.refresh();
         fx
+    }
+    /// Handle on the position in the source, updated as frames are decoded.
+    pub fn position(&self) -> SharedPos {
+        self.pos.clone()
+    }
+    fn publish_pos(&self) {
+        self.pos.set(Duration::from_secs_f64(
+            self.pos_frames as f64 / self.sr as f64,
+        ));
     }
     fn flush_tap(&mut self) {
         if let Some(tap) = &self.tap
@@ -320,8 +354,10 @@ impl<S: Source> Iterator for Fx<S> {
         if self.frames.is_multiple_of(REFRESH_FRAMES) {
             self.refresh();
             self.flush_tap();
+            self.publish_pos();
         }
         self.frames += 1;
+        self.pos_frames += 1;
         self.advance_frame();
         for ch in 0..self.out.len() {
             let x = self.out[ch];
@@ -361,6 +397,11 @@ impl<S: Source> Source for Fx<S> {
         self.inner.total_duration()
     }
     fn try_seek(&mut self, pos: Duration) -> Result<(), rodio::source::SeekError> {
-        self.inner.try_seek(pos)
+        self.inner.try_seek(pos)?;
+        // The decoder clamps a target past the end to the end itself, so the
+        // position may be a little short until the stream reports it is over.
+        self.pos_frames = (pos.as_secs_f64() * self.sr as f64).round() as u64;
+        self.publish_pos();
+        Ok(())
     }
 }

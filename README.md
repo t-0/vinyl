@@ -164,3 +164,10 @@ They push 200k random operations through the app state against an 8k-track libra
 ### v1.0.12
 
 - dependency updates
+
+### v1.0.13
+
+- dependency updates
+- compute time adjusting from playback speed
+- rewind/fast forward with edge hold
+- comment and clippy fixes

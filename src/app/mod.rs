@@ -30,8 +30,12 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use view_state::ViewState;
+/// How long a seek stays paused at the edge of a track after the last key
+/// repeat before treating the key as released. Longer than a key-repeat
+/// interval, short enough that letting go feels immediate.
+const SEEK_HOLD: Duration = Duration::from_millis(400);
 fn reveal_command(path: &std::path::Path) -> Command {
     let mut c = if cfg!(target_os = "macos") {
         let mut c = Command::new("open");
@@ -52,13 +56,14 @@ fn reveal_command(path: &std::path::Path) -> Command {
         .stderr(Stdio::null());
     c
 }
+/// Stands for the track path in a configured editor command.
+const FILE_PLACEHOLDER: &str = "{file}";
 /// Builds the editor invocation: `words` is the configured command split
 /// into program and arguments. Every `{file}` in the arguments is replaced
 /// by the track path; without one the path goes last. On macOS a `.app`
 /// bundle is started through `open -a`, which is how bundles are launched;
 /// `open` returns as soon as the app has the file, so that only makes sense
 /// in GUI mode.
-const FILE_PLACEHOLDER: &str = "{file}";
 fn editor_command(words: &[String], path: &std::path::Path) -> Command {
     let program = words[0].trim_end_matches('/');
     let file = path.to_string_lossy();
@@ -115,6 +120,10 @@ pub struct App {
     /// user, so if it landed off screen the list should scroll to centre it.
     pub recenter: [bool; 3],
     pub speed_pct: i32,
+    /// Set while a seek has hit an edge of the track and is holding there
+    /// paused: when to resume if no further seek in the same direction
+    /// arrives, and whether that direction is forward.
+    seek_hold: Option<(Instant, bool)>,
     pub shuffle: bool,
     shuffle_rng: u64,
     shuffle_history: Vec<usize>,
@@ -186,6 +195,7 @@ impl App {
             offsets: [0; 3],
             recenter: [false; 3],
             speed_pct: 0,
+            seek_hold: None,
             shuffle: false,
             shuffle_rng: SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -612,6 +622,7 @@ impl App {
         if i >= self.tracks.len() {
             return;
         }
+        self.seek_hold = None;
         self.playing = Some(i);
         self.pending_play = Some(i);
         self.sync_cursors_to(i);
@@ -665,6 +676,11 @@ impl App {
         }
     }
     pub fn toggle_play(&mut self) {
+        if self.seek_hold.is_some() {
+            // Paused only by the hold: the user wants it playing again.
+            self.end_seek_hold();
+            return;
+        }
         if self.playing.is_some() {
             if let Some(a) = &self.audio {
                 a.toggle_pause();
@@ -741,13 +757,41 @@ impl App {
     pub fn activate_cursor(&mut self) {
         self.play_cursor();
     }
+    /// Seeks the playing track by `delta_secs`.
+    ///
+    /// Seeking into either edge of the track (fast-forward into the end,
+    /// rewind into the start) pauses there rather than letting each key
+    /// repeat jump back to the clamp point, which replays the same fraction
+    /// of a second over and over. The terminal doesn't report key releases,
+    /// so the key counts as held while repeats in the same direction keep
+    /// arriving; once they stop for `SEEK_HOLD`, playback resumes.
     pub fn seek(&mut self, delta_secs: f64) {
         let Some(t) = self.playing_track() else {
             return;
         };
         let total = t.duration_secs;
+        let forward = delta_secs > 0.0;
+        if let Some((_, dir)) = self.seek_hold
+            && dir == forward
+        {
+            self.seek_hold = Some((Instant::now() + SEEK_HOLD, forward));
+            return;
+        }
+        self.end_seek_hold();
         if let Some(a) = &self.audio {
-            a.seek_by(delta_secs, total);
+            let was_playing = !a.is_paused();
+            if a.seek_by(delta_secs, total) && was_playing {
+                a.pause();
+                self.seek_hold = Some((Instant::now() + SEEK_HOLD, forward));
+            }
+        }
+    }
+    /// Ends a hold at the edge of a track (see `seek`), resuming playback.
+    fn end_seek_hold(&mut self) {
+        if self.seek_hold.take().is_some()
+            && let Some(a) = &self.audio
+        {
+            a.resume();
         }
     }
     pub fn adjust_speed(&mut self, delta: i32) {
@@ -761,7 +805,7 @@ impl App {
     fn set_speed_pct(&mut self, pct: i32) {
         self.speed_pct = pct.clamp(-50, 100);
         let s = self.speed();
-        if let Some(a) = &self.audio {
+        if let Some(a) = &mut self.audio {
             a.set_speed(s);
         }
     }
@@ -1143,6 +1187,9 @@ impl App {
     pub fn tick(&mut self) -> Result<()> {
         self.poll_index();
         self.poll_measurement();
+        if self.seek_hold.is_some_and(|(t, _)| Instant::now() >= t) {
+            self.end_seek_hold();
+        }
         if self.pending_play.is_none()
             && let (Some(_), Some(audio)) = (self.playing, &self.audio)
             && audio.finished()

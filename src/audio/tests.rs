@@ -297,3 +297,16 @@ fn soak_decoder_seeks_and_streams_long_file() {
     );
     assert!(stream.as_secs_f64() < secs / 5.0, "slower than 5x realtime");
 }
+#[test]
+fn seek_target_clamps_to_track_bounds() {
+    assert_eq!(seek_target(10.0, 5.0, 100.0), 15.0);
+    assert_eq!(seek_target(10.0, -5.0, 100.0), 5.0);
+    assert_eq!(seek_target(2.0, -5.0, 100.0), 0.0);
+    // Overshooting the end lands half a second before it, so the tail plays
+    // out and the track ends instead of looping on the same spot.
+    assert_eq!(seek_target(95.0, 30.0, 100.0), 99.5);
+    assert_eq!(seek_target(99.5, 5.0, 100.0), 99.5);
+    // Unknown length: only the start is a limit.
+    assert_eq!(seek_target(95.0, 30.0, 0.0), 125.0);
+    assert_eq!(seek_target(0.2, 5.0, 0.3), 0.0);
+}

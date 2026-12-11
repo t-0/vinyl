@@ -1,7 +1,7 @@
 mod file_slice;
 #[cfg(test)]
 mod tests;
-use crate::fx::{Fx, FxParams, NORMALIZE_RANGE_DB, NORMALIZE_TARGET_DB, SharedParams};
+use crate::fx::{Fx, FxParams, NORMALIZE_RANGE_DB, NORMALIZE_TARGET_DB, SharedParams, SharedPos};
 use crate::spectrum::{SharedTap, Tap};
 use anyhow::{Context, Result};
 pub use file_slice::FileSlice;
@@ -49,6 +49,23 @@ pub struct Audio {
     player: Player,
     fx: SharedParams,
     tap: SharedTap,
+    /// Position in the file of whatever is loaded, kept by the FX chain.
+    pos: SharedPos,
+    /// Playback speed; the player's clock runs at this rate relative to the
+    /// file, so seek targets are divided by it (see `seek_by`).
+    speed: f32,
+}
+/// Where a seek by `delta_secs` from `cur` lands, in seconds into a track of
+/// `total_secs`: never before the start, and when the length is known never
+/// closer than half a second to the end, so a seek that overshoots plays the
+/// tail out and the track ends normally.
+pub fn seek_target(cur: f64, delta_secs: f64, total_secs: f64) -> f64 {
+    let target = (cur + delta_secs).max(0.0);
+    if total_secs > 0.0 {
+        target.min((total_secs - 0.5).max(0.0))
+    } else {
+        target
+    }
 }
 pub fn locate_audio(path: &Path) -> Result<(File, u64, u64, Option<String>)> {
     let mut file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
@@ -384,11 +401,15 @@ impl Audio {
             player,
             fx: Arc::new(Mutex::new(fx)),
             tap: Tap::new(),
+            pos: SharedPos::default(),
+            speed: 1.0,
         })
     }
     pub fn load(&mut self, path: &Path, speed: f32) -> Result<()> {
         let source = open_decoder(path)?;
         let source = Fx::new(source, self.fx.clone(), Some(self.tap.clone()));
+        self.pos = source.position();
+        self.speed = speed;
         self.player.clear();
         self.player.set_speed(speed);
         self.player.append(source);
@@ -422,21 +443,39 @@ impl Audio {
     pub fn finished(&self) -> bool {
         self.player.empty()
     }
+    /// Position in the file, in the file's own time: it reaches the listed
+    /// length exactly when the track ends, whatever the playback speed.
     pub fn position(&self) -> Duration {
-        self.player.get_pos()
+        self.pos.get()
     }
-    pub fn set_speed(&self, speed: f32) {
+    pub fn set_speed(&mut self, speed: f32) {
+        self.speed = speed;
         self.player.set_speed(speed);
     }
-    pub fn seek_by(&self, delta_secs: f64, total_secs: f64) {
+    /// Seeks `delta_secs` (file time) from the current position.
+    ///
+    /// The player takes seek targets on its own clock, which runs `speed`
+    /// times as fast as the file, so the target in file time is divided by
+    /// the speed before it is handed over.
+    ///
+    /// Returns whether the seek ran into either edge of the track (and so
+    /// was clamped: to the start, or to just before the end).
+    pub fn seek_by(&self, delta_secs: f64, total_secs: f64) -> bool {
         let cur = self.position().as_secs_f64();
-        let mut target = cur + delta_secs;
-        if target < 0.0 {
-            target = 0.0;
-        }
-        if total_secs > 0.0 && target > total_secs - 0.5 {
-            target = (total_secs - 0.5).max(0.0);
-        }
-        let _ = self.player.try_seek(Duration::from_secs_f64(target));
+        let target = seek_target(cur, delta_secs, total_secs);
+        let hit_edge = if delta_secs > 0.0 {
+            total_secs > 0.0 && cur + delta_secs >= total_secs - 0.5
+        } else {
+            delta_secs < 0.0 && cur + delta_secs <= 0.0
+        };
+        let speed = if self.speed > 0.0 {
+            self.speed as f64
+        } else {
+            1.0
+        };
+        let _ = self
+            .player
+            .try_seek(Duration::from_secs_f64(target / speed));
+        hit_edge
     }
 }

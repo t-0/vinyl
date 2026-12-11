@@ -38,14 +38,14 @@ impl Analyser {
         let (lo, hi) = (40.0f32, (16_000.0f32).min(sr * 0.45));
         let ratio = hi / lo;
         let mut prev_end = (lo / bin_hz).max(1.0) as usize;
-        for b in 0..BANDS {
+        for (b, edge) in self.edges.iter_mut().enumerate() {
             let f_end = lo * ratio.powf((b + 1) as f32 / BANDS as f32);
             let mut end = (f_end / bin_hz).round() as usize;
             if end <= prev_end {
                 end = prev_end + 1;
             }
             let end = end.min(FFT_SIZE / 2);
-            self.edges[b] = (prev_end, end.max(prev_end + 1));
+            *edge = (prev_end, end.max(prev_end + 1));
             prev_end = end;
         }
         self.edges_rate = sr;
